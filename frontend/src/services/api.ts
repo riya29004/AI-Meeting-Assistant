@@ -1,4 +1,11 @@
-export const API_BASE = (import.meta.env.VITE_API_BASE_URL || 'http://127.0.0.1:8000').replace(/\/$/, '');
+// Keep the frontend and API on the same local hostname. `localhost` and
+// `127.0.0.1` are different cookie sites, so mixing them drops the session
+// cookie even when fetch uses `credentials: 'include'`.
+const localApiHost = typeof window !== 'undefined' && window.location.hostname === 'localhost'
+  ? 'localhost'
+  : '127.0.0.1';
+
+export const API_BASE = (import.meta.env.VITE_API_BASE_URL || `http://${localApiHost}:8000`).replace(/\/$/, '');
 
 export function apiFetch(path: string, init: RequestInit = {}) {
   const url = /^https?:\/\//i.test(path) ? path : `${API_BASE}${path.startsWith('/') ? path : `/${path}`}`;
@@ -11,9 +18,67 @@ export function audioSocketUrl(meetingId: string) {
   return `${url.origin}/api/meetings/${encodeURIComponent(meetingId)}/audio`;
 }
 
-export async function authenticate(path: '/api/auth/login' | '/api/auth/register', email: string, password: string) {
-  const response = await apiFetch(path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ email, password }) });
+export async function authenticate(path: '/api/auth/login' | '/api/auth/register', email: string, password: string, role: 'manager' | 'employee', invitationCode = '') {
+  const response = await apiFetch(path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ email, password, role, ...(invitationCode ? { invitation_code: invitationCode } : {}) }) });
   if (!response.ok) throw await readError(response, path.endsWith('login') ? 'Sign in failed.' : 'Registration failed.');
+  return response.json();
+}
+
+export async function logout() {
+  const response = await apiFetch('/api/auth/logout', { method: 'POST' });
+  profileCache = null;
+  profileRequest = null;
+  if (!response.ok) throw await readError(response, 'Could not log out. Please try again.');
+}
+
+export async function getCurrentUser(): Promise<{ id: string; email: string; workspace_id: string; role: 'manager' | 'employee' }> {
+  const response = await apiFetch('/api/auth/me');
+  if (!response.ok) throw await readError(response, 'Sign in to continue.');
+  return response.json();
+}
+
+export type UserProfile = { id: string; name: string; email: string; phone: string };
+
+let profileCache: UserProfile | null = null;
+let profileRequest: Promise<UserProfile> | null = null;
+
+export async function getProfile(): Promise<UserProfile> {
+  if (profileCache) return profileCache;
+  if (!profileRequest) {
+    profileRequest = apiFetch('/api/auth/profile').then(async (response) => {
+      if (!response.ok) throw await readError(response, 'Could not load your profile.');
+      profileCache = await response.json() as UserProfile;
+      return profileCache;
+    }).catch((error: unknown) => {
+      profileRequest = null;
+      throw error;
+    });
+  }
+  return profileRequest;
+}
+
+export async function updateProfile(profile: Pick<UserProfile, 'name' | 'phone'>): Promise<UserProfile> {
+  const response = await apiFetch('/api/auth/profile', {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(profile),
+  });
+  if (!response.ok) throw await readError(response, 'Could not save your profile.');
+  profileCache = await response.json() as UserProfile;
+  return profileCache;
+}
+
+export async function createEmployeeInvitation(): Promise<{ code: string; expires_at: string }> {
+  const response = await apiFetch('/api/auth/workspace/invitations', { method: 'POST' });
+  if (!response.ok) throw await readError(response, 'Could not create an employee invitation.');
+  return response.json();
+}
+
+export type WorkspaceEmployee = { id: string; email: string; name?: string };
+
+export async function getWorkspaceEmployees(): Promise<WorkspaceEmployee[]> {
+  const response = await apiFetch('/api/auth/workspace/employees');
+  if (!response.ok) throw await readError(response, 'Could not load workspace employees.');
   return response.json();
 }
 
@@ -49,6 +114,13 @@ export type MeetingRecord = {
   task_count?: number;
   tasks?: MeetingTask[];
   transcript?: string;
+  summary?: string;
+  key_points?: string[];
+  decisions?: string[];
+  error?: string | null;
+  started_at?: string | null;
+  ended_at?: string | null;
+  segments?: { start: number; end: number; speaker?: string | null; text: string }[];
 };
 
 export type MeetingTask = {
@@ -57,12 +129,14 @@ export type MeetingTask = {
   meeting_title?: string;
   title: string;
   assignee: string;
+  assignee_user_id?: string | null;
+  assignment_email_status?: 'sent' | 'not_configured' | 'failed';
   due_date: string | null;
   status: 'needs_review' | 'pending' | 'completed' | 'rejected';
   source_text?: string;
 };
 
-export type TaskChanges = Partial<Pick<MeetingTask, 'title' | 'assignee' | 'due_date' | 'status'>>;
+export type TaskChanges = Partial<Pick<MeetingTask, 'title' | 'assignee_user_id' | 'due_date' | 'status'>>;
 
 export type MeetingWithTasks = MeetingRecord & { id: string; tasks?: MeetingTask[] };
 
@@ -74,9 +148,27 @@ export async function getCurrentUserEmail(): Promise<string> {
 }
 
 export type MeetingStatistics = { total_meetings?: number; processed_meetings?: number; open_tasks?: number };
+export type EmployeeTaskAnalytics = {
+  as_of: string;
+  assigned: number;
+  open: number;
+  completed: number;
+  overdue: number;
+  completion_rate: number;
+};
+export type ManagerTaskAnalytics = {
+  as_of: string;
+  meetings: number;
+  processed_meetings: number;
+  assigned: number;
+  open: number;
+  completed: number;
+  overdue: number;
+  needs_review: number;
+  completion_rate: number;
+  employees: { id: string; name: string; email: string; assigned: number; open: number; completed: number }[];
+};
 type MeetingsResponse = { meetings?: MeetingRecord[]; statistics?: MeetingStatistics };
-type UploadResponse = { message?: string; filename?: string; detail?: string };
-
 export type MeetingsResult = { records: MeetingRecord[] | null; statistics: MeetingStatistics | null };
 
 async function readError(response: Response, fallback: string) {
@@ -89,15 +181,42 @@ export async function checkBackend() {
   if (!response.ok) throw await readError(response, 'Backend health check failed.');
 }
 
+export async function getEmployeeTaskAnalytics(): Promise<EmployeeTaskAnalytics> {
+  const response = await apiFetch('/api/analytics/employee');
+  if (!response.ok) throw await readError(response, 'Could not load your task analytics.');
+  return response.json();
+}
+
+export async function getManagerTaskAnalytics(): Promise<ManagerTaskAnalytics> {
+  const response = await apiFetch('/api/analytics/manager');
+  if (!response.ok) throw await readError(response, 'Could not load workspace analytics.');
+  return response.json();
+}
+
 export async function listMeetings(): Promise<MeetingsResult> {
-  const response = await apiFetch('/api/meetings');
-  if (!response.ok) throw await readError(response, 'Could not load meetings.');
-  const data = await response.json() as MeetingsResponse | MeetingRecord[];
-  if (Array.isArray(data)) return { records: data, statistics: null };
-  return {
-    records: Array.isArray(data.meetings) ? data.meetings : null,
-    statistics: data.statistics ?? null,
-  };
+  const controller = new AbortController();
+  const timeout = window.setTimeout(() => controller.abort(), 20_000);
+  try {
+    const response = await apiFetch('/api/meetings', { signal: controller.signal });
+    if (!response.ok) throw await readError(response, 'Could not load meetings.');
+    const data = await response.json() as MeetingsResponse | MeetingRecord[];
+    if (Array.isArray(data)) return { records: data, statistics: null };
+    return {
+      records: Array.isArray(data.meetings) ? data.meetings : null,
+      statistics: data.statistics ?? null,
+    };
+  } catch (reason) {
+    if (controller.signal.aborted) throw new Error('Loading tasks timed out. Please check the backend connection and retry.');
+    throw reason;
+  } finally {
+    window.clearTimeout(timeout);
+  }
+}
+
+export async function getMeeting(meetingId: string): Promise<MeetingWithTasks> {
+  const response = await apiFetch(`/api/meetings/${encodeURIComponent(meetingId)}`);
+  if (!response.ok) throw await readError(response, 'Could not load this meeting.');
+  return response.json() as Promise<MeetingWithTasks>;
 }
 
 export async function updateMeetingTask(meetingId: string, taskId: string, changes: TaskChanges): Promise<MeetingTask> {
@@ -110,7 +229,12 @@ export async function updateMeetingTask(meetingId: string, taskId: string, chang
   return response.json() as Promise<MeetingTask>;
 }
 
-export async function createMeetingTask(meetingId: string, task: { title: string; assignee: string; due_date: string | null }): Promise<MeetingTask> {
+export async function deleteMeetingTask(meetingId: string, taskId: string): Promise<void> {
+  const response = await apiFetch(`/api/meetings/${encodeURIComponent(meetingId)}/tasks/${encodeURIComponent(taskId)}`, { method: 'DELETE' });
+  if (!response.ok) throw await readError(response, 'Could not delete the completed task. Please try again.');
+}
+
+export async function createMeetingTask(meetingId: string, task: { title: string; assignee_user_id: string | null; due_date: string | null }): Promise<MeetingTask> {
   const response = await apiFetch(`/api/meetings/${encodeURIComponent(meetingId)}/tasks`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -125,12 +249,3 @@ export async function analyzeMeeting(meetingId: string): Promise<MeetingWithTask
   if (!response.ok) throw await readError(response, 'Could not analyze this meeting.');
   return response.json() as Promise<MeetingWithTasks>;
 }
-
-export async function uploadAudio(blob: Blob, filename: string) {
-  const form = new FormData();
-  form.append('file', blob, filename);
-  const response = await apiFetch('/api/meetings/upload', { method: 'POST', body: form });
-  if (!response.ok) throw await readError(response, 'Audio upload failed.');
-  return await response.json() as UploadResponse;
-}
-

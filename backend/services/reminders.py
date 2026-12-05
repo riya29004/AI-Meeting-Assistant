@@ -1,4 +1,4 @@
-"""Scheduled email reminders for pending tasks with due dates."""
+"""Task assignment notifications and scheduled due-date email reminders."""
 
 from __future__ import annotations
 
@@ -11,7 +11,7 @@ import ssl
 from datetime import date, datetime, timezone
 from email.message import EmailMessage
 
-from database import connect, supabase_client, supabase_configured
+from database import connect
 
 logger = logging.getLogger(__name__)
 EMAIL_PATTERN = re.compile(r"^[^\s@<>]+@[^\s@<>]+\.[^\s@<>]+$")
@@ -50,6 +50,30 @@ def _send_email(recipient: str, subject: str, body: str, reply_to: str | None = 
         smtp.send_message(message)
 
 
+def send_task_assignment_email(recipient: str, title: str, due_date: str | None, meeting_title: str) -> str:
+    """Notify an employee after a manager assigns a confirmed task."""
+    if not smtp_is_configured():
+        return "not_configured"
+    if not EMAIL_PATTERN.fullmatch(recipient.strip()):
+        return "failed"
+
+    due = f"Due date: {due_date}\n" if due_date else "No due date was set.\n"
+    body = (
+        f"A task has been assigned to you in MeetMind.\n\n"
+        f"Task: {title}\n"
+        f"Meeting: {meeting_title}\n"
+        f"{due}\n"
+        "Sign in to your MeetMind employee dashboard to view the task and update its status.\n"
+    )
+    try:
+        _send_email(recipient.strip(), "A task was assigned to you in MeetMind", body)
+    except (OSError, smtplib.SMTPException, ValueError) as exc:
+        logger.warning("Could not send assignment email (%s)", type(exc).__name__)
+        return "failed"
+    logger.info("Sent MeetMind task assignment email to employee account")
+    return "sent"
+
+
 def send_due_task_reminders(today: date | None = None) -> int:
     """Send one email per pending task per day once its due date arrives."""
     if not smtp_is_configured():
@@ -57,17 +81,15 @@ def send_due_task_reminders(today: date | None = None) -> int:
 
     current_date = today or date.today()
     day_key = current_date.isoformat()
-    if supabase_configured():
-        rows = supabase_client().table("tasks").select("id,title,assignee,due_date").eq("status", "pending").not_.is_("due_date", "null").order("due_date").execute().data or []
-    else:
-        with connect() as db:
-            rows = db.execute(
-                """SELECT tasks.id, tasks.title, tasks.assignee, tasks.due_date
-                   FROM tasks
-                   JOIN meetings ON meetings.id = tasks.meeting_id
-                   WHERE tasks.status = 'pending' AND tasks.due_date IS NOT NULL
-                   ORDER BY tasks.due_date"""
-            ).fetchall()
+    with connect() as db:
+        rows = db.execute(
+            """SELECT tasks.id, tasks.title, COALESCE(users.email, tasks.assignee, '') AS assignee, tasks.due_date
+               FROM tasks
+               JOIN meetings ON meetings.id = tasks.meeting_id
+               LEFT JOIN users ON users.id = tasks.assignee_user_id
+               WHERE tasks.status = 'pending' AND tasks.due_date IS NOT NULL
+               ORDER BY tasks.due_date"""
+        ).fetchall()
 
     sent = 0
     for row in rows:
@@ -81,14 +103,11 @@ def send_due_task_reminders(today: date | None = None) -> int:
         if due_date > current_date:
             continue
 
-        if supabase_configured():
-            already_sent = supabase_client().table("task_reminder_sends").select("task_id").eq("task_id", row["id"]).eq("reminder_date", day_key).limit(1).execute().data
-        else:
-            with connect() as db:
-                already_sent = db.execute(
-                    "SELECT 1 FROM task_reminder_sends WHERE task_id = ? AND reminder_date = ?",
-                    (row["id"], day_key),
-                ).fetchone()
+        with connect() as db:
+            already_sent = db.execute(
+                "SELECT 1 FROM task_reminder_sends WHERE task_id = ? AND reminder_date = ?",
+                (row["id"], day_key),
+            ).fetchone()
         if already_sent:
             continue
 
@@ -107,14 +126,11 @@ def send_due_task_reminders(today: date | None = None) -> int:
             continue
 
         reminder_row = {"task_id": row["id"], "reminder_date": day_key, "sent_at": datetime.now(timezone.utc).isoformat()}
-        if supabase_configured():
-            supabase_client().table("task_reminder_sends").upsert(reminder_row, on_conflict="task_id,reminder_date", ignore_duplicates=True).execute()
-        else:
-            with connect() as db:
-                db.execute(
-                    "INSERT OR IGNORE INTO task_reminder_sends (task_id, reminder_date, sent_at) VALUES (?, ?, ?)",
-                    (row["id"], day_key, reminder_row["sent_at"]),
-                )
+        with connect() as db:
+            db.execute(
+                "INSERT OR IGNORE INTO task_reminder_sends (task_id, reminder_date, sent_at) VALUES (?, ?, ?)",
+                (row["id"], day_key, reminder_row["sent_at"]),
+            )
         sent += 1
     return sent
 

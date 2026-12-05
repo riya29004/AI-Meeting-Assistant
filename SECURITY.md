@@ -15,11 +15,11 @@ This build is for one machine. Start FastAPI on `127.0.0.1` and Vite on `127.0.0
 - Speaker model usage telemetry is disabled by default; the gated model must still be downloaded from Hugging Face at first use.
 - LLM calls are optional and happen only when `LLM_API_KEY` is configured. The base URL must use HTTPS, except loopback URLs for local models; redirects are disabled. The transcript is sent to that configured provider for analysis.
 - Email reminders are disabled until SMTP settings are configured. Reminders send the task title and due date to the email address in the assignee field; transcripts are not included. Keep SMTP credentials private in `backend/.env` and use TLS.
-- Supabase's secret API key is used only by the FastAPI backend and bypasses table RLS. Keep it in backend/server environment variables, never in frontend code; API routes enforce session and workspace checks.
+- The Neon PostgreSQL connection string is used only by the FastAPI backend. Keep it in `backend/.env`, never in frontend code; API routes enforce session and workspace checks.
 
 ## Remaining risks and boundaries
 
-- SQLite/Supabase records, transcripts, summaries, tasks, and retained recordings are **not application-encrypted at rest**. Use operating-system disk encryption for local files and protect the Supabase database credentials. Supabase integration stores records only; audio remains on the local machine.
+- Neon records, transcripts, summaries, and tasks, plus retained local recordings, are **not application-encrypted at rest**. Use operating-system disk encryption for local files and protect the Neon connection string. Neon stores records only; audio remains on the local machine.
 - Workspace members can see and delete shared meetings. Do not invite someone who should not have access to the workspace’s meeting data.
 - The app has no email verification or password recovery. Invite codes are shown once and must be shared through a channel you trust.
 - Browser reminders work only while the workspace is open. This is not a background notification service.

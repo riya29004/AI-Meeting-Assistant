@@ -1,0 +1,97 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1400" height="900" viewBox="0 0 1400 900" role="img" aria-labelledby="title desc">
+  <title id="title">MeetMind Data Flow Diagram — Level 0</title>
+  <desc id="desc">Context diagram showing the MeetMind application, users, Neon PostgreSQL, local audio storage, optional LLM provider, and SMTP email service with labeled data flows.</desc>
+  <defs>
+    <marker id="arrow" markerWidth="10" markerHeight="10" refX="8" refY="5" orient="auto" markerUnits="strokeWidth"><path d="M0,0 L10,5 L0,10 z" fill="#111"/></marker>
+    <style>
+      text { font-family: Arial, Helvetica, sans-serif; fill: #111; }
+      .title { font-size: 30px; font-weight: 700; }
+      .subtitle { font-size: 15px; fill: #333; }
+      .entity { fill: #fff; stroke: #111; stroke-width: 2.5; }
+      .system { fill: #fff; stroke: #111; stroke-width: 3; }
+      .label { font-size: 17px; font-weight: 700; }
+      .small { font-size: 14px; }
+      .flow { fill: none; stroke: #111; stroke-width: 2; marker-end: url(#arrow); }
+      .flowlabel { font-size: 13px; font-weight: 600; paint-order: stroke; stroke: #fff; stroke-width: 5px; stroke-linejoin: round; }
+      .boundary { fill: none; stroke: #555; stroke-width: 1.5; stroke-dasharray: 8 7; }
+    </style>
+  </defs>
+  <rect width="1400" height="900" fill="#fff"/>
+  <text class="title" x="700" y="48" text-anchor="middle">MeetMind — Data Flow Diagram (Level 0)</text>
+  <text class="subtitle" x="700" y="76" text-anchor="middle">System context • One process • External entities and persistent stores</text>
+
+  <!-- System boundary -->
+  <rect class="boundary" x="260" y="125" width="880" height="650" rx="18"/>
+  <text class="small" x="280" y="151">MeetMind application boundary (React client + FastAPI backend)</text>
+
+  <!-- External entities and stores -->
+  <rect class="entity" x="40" y="335" width="185" height="105" rx="2"/>
+  <text class="label" x="132" y="372" text-anchor="middle">E1  Workspace user</text>
+  <text class="small" x="132" y="400" text-anchor="middle">Manager / employee</text>
+  <text class="small" x="132" y="421" text-anchor="middle">(browser)</text>
+
+  <rect class="entity" x="1175" y="175" width="185" height="92" rx="2"/>
+  <text class="label" x="1267" y="210" text-anchor="middle">E2  LLM provider</text>
+  <text class="small" x="1267" y="237" text-anchor="middle">Optional HTTPS API</text>
+
+  <rect class="entity" x="1175" y="365" width="185" height="92" rx="2"/>
+  <text class="label" x="1267" y="400" text-anchor="middle">E3  SMTP service</text>
+  <text class="small" x="1267" y="427" text-anchor="middle">Email delivery</text>
+
+  <!-- Data stores -->
+  <path class="entity" d="M48 590 C48 570 222 570 222 590 L222 675 C222 695 48 695 48 675 Z"/>
+  <ellipse class="entity" cx="135" cy="590" rx="87" ry="20"/>
+  <text class="label" x="135" y="625" text-anchor="middle">D1  Local audio</text>
+  <text class="small" x="135" y="649" text-anchor="middle">Recordings directory</text>
+  <text class="small" x="135" y="671" text-anchor="middle">(backend host)</text>
+
+  <path class="entity" d="M1178 575 C1178 555 1357 555 1357 575 L1357 670 C1357 690 1178 690 1178 670 Z"/>
+  <ellipse class="entity" cx="1267.5" cy="575" rx="89.5" ry="20"/>
+  <text class="label" x="1267" y="614" text-anchor="middle">D2  Neon Postgres</text>
+  <text class="small" x="1267" y="640" text-anchor="middle">Users, workspaces, meetings,</text>
+  <text class="small" x="1267" y="660" text-anchor="middle">transcripts, tasks, sessions</text>
+
+  <!-- Single context process -->
+  <circle class="system" cx="700" cy="445" r="155"/>
+  <text class="label" x="700" y="425" text-anchor="middle" font-size="22">0</text>
+  <text class="label" x="700" y="457" text-anchor="middle" font-size="22">MeetMind</text>
+  <text class="small" x="700" y="483" text-anchor="middle">Meeting capture, transcription,</text>
+  <text class="small" x="700" y="504" text-anchor="middle">analysis, task management</text>
+
+  <!-- User flows -->
+  <path class="flow" d="M225 360 C340 320 430 315 555 360"/>
+  <text class="flowlabel" x="385" y="316" text-anchor="middle">Audio stream; credentials; meeting input;</text>
+  <text class="flowlabel" x="385" y="334" text-anchor="middle">task edits; contact message</text>
+  <path class="flow" d="M555 510 C430 555 335 545 225 420"/>
+  <text class="flowlabel" x="385" y="557" text-anchor="middle">Transcript, insights, tasks, analytics,</text>
+  <text class="flowlabel" x="385" y="575" text-anchor="middle">meeting history, status / errors</text>
+
+  <!-- LLM flows -->
+  <path class="flow" d="M840 340 C940 240 1030 205 1175 210"/>
+  <text class="flowlabel" x="1002" y="230" text-anchor="middle">Transcript for optional analysis</text>
+  <path class="flow" d="M1175 250 C1045 290 960 325 835 382"/>
+  <text class="flowlabel" x="1010" y="300" text-anchor="middle">Summary, key points, decisions,</text>
+  <text class="flowlabel" x="1010" y="318" text-anchor="middle">suggested tasks</text>
+
+  <!-- Email flows -->
+  <path class="flow" d="M850 425 C965 405 1060 405 1175 408"/>
+  <text class="flowlabel" x="1012" y="389" text-anchor="middle">Task assignment / due-date email;</text>
+  <text class="flowlabel" x="1012" y="407" text-anchor="middle">contact form email</text>
+  <path class="flow" d="M1175 443 C1060 465 960 468 850 455"/>
+  <text class="flowlabel" x="1010" y="487" text-anchor="middle">Delivery result / SMTP response</text>
+
+  <!-- Database flows -->
+  <path class="flow" d="M840 530 C945 590 1050 610 1178 615"/>
+  <text class="flowlabel" x="1004" y="570" text-anchor="middle">Read / write account, workspace,</text>
+  <text class="flowlabel" x="1004" y="588" text-anchor="middle">meeting, transcript, task data</text>
+  <path class="flow" d="M1178 650 C1055 680 950 650 835 555"/>
+  <text class="flowlabel" x="1005" y="681" text-anchor="middle">Queried records and persistence results</text>
+
+  <!-- Local audio flows -->
+  <path class="flow" d="M555 545 C440 620 330 635 222 637"/>
+  <text class="flowlabel" x="390" y="628" text-anchor="middle">Write / read / delete recording files</text>
+  <path class="flow" d="M222 665 C330 720 435 690 570 575"/>
+  <text class="flowlabel" x="390" y="716" text-anchor="middle">Audio bytes for transcription</text>
+
+  <text class="small" x="700" y="824" text-anchor="middle">Monochrome context DFD • Optional provider flows occur only when configured</text>
+</svg>

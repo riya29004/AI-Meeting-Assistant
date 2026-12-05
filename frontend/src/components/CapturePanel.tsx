@@ -1,228 +1,260 @@
-import { useEffect, useRef, useState } from 'react';
-import { ArrowRight, Headphones, Mic, Pause, Play, Radio, RefreshCw, ShieldCheck, Square } from 'lucide-react';
-import { uploadAudio } from '../services/api';
+import { useEffect, useRef, useState, type ReactNode } from 'react';
+import { ArrowRight, AudioLines, Check, Headphones, LoaderCircle, Mic, ShieldCheck, Square, Wifi } from 'lucide-react';
+import { apiFetch, audioSocketUrl } from '../services/api';
 
-type AudioSource = 'meeting' | 'microphone';
-type CaptureStatus = 'idle' | 'requesting' | 'recording' | 'paused' | 'ready' | 'error';
-type CaptureFile = { blob: Blob; name: string; seconds: number };
-type CaptureFiles = Partial<Record<AudioSource, CaptureFile>>;
-type CaptureStates = Record<AudioSource, CaptureStatus>;
-type CaptureTimes = Record<AudioSource, number>;
+type CaptureStatus = 'ready' | 'requesting' | 'connecting' | 'recording' | 'processing' | 'completed' | 'failed';
+type ProcessingPhase = 'transcription' | 'speaker_labels' | 'analysis' | 'saving' | '';
+type TranscriptSegment = { start: number; end: number; speaker?: string | null; text: string };
 
-export default function CapturePanel({ backendOnline }: { backendOnline: boolean }) {
+export default function CapturePanel({ backendOnline, onMeetingComplete }: { backendOnline: boolean; onMeetingComplete?: () => Promise<void> }) {
   const [meetingTitle, setMeetingTitle] = useState('');
-  const [status, setStatus] = useState<CaptureStates>({ meeting: 'idle', microphone: 'idle' });
-  const [files, setFiles] = useState<CaptureFiles>({});
-  const [elapsed, setElapsed] = useState<CaptureTimes>({ meeting: 0, microphone: 0 });
-  const [uploading, setUploading] = useState(false);
-  const [uploadMessage, setUploadMessage] = useState('');
+  const [status, setStatus] = useState<CaptureStatus>('ready');
+  const [processingPhase, setProcessingPhase] = useState<ProcessingPhase>('');
+  const [transcript, setTranscript] = useState('');
+  const [summary, setSummary] = useState('');
   const [error, setError] = useState('');
+  const [notice, setNotice] = useState('');
+  const [seconds, setSeconds] = useState(0);
   const [consent, setConsent] = useState(false);
-  const streams = useRef<Partial<Record<AudioSource, MediaStream>>>({});
-  const recorders = useRef<Partial<Record<AudioSource, MediaRecorder>>>({});
-  const startedAt = useRef<Partial<Record<AudioSource, number>>>({});
-  const accumulatedSeconds = useRef<CaptureTimes>({ meeting: 0, microphone: 0 });
-  const latestFiles = useRef(files);
-
-  useEffect(() => { latestFiles.current = files; }, [files]);
+  const socketRef = useRef<WebSocket | null>(null);
+  const recorderRef = useRef<MediaRecorder | null>(null);
+  const streamsRef = useRef<MediaStream[]>([]);
+  const audioContextRef = useRef<AudioContext | null>(null);
+  const dataQueueRef = useRef<Promise<void>>(Promise.resolve());
+  const terminalRef = useRef(false);
+  const statusRef = useRef<CaptureStatus>('ready');
+  const recordingStartedAtRef = useRef(0);
 
   useEffect(() => {
-    const interval = window.setInterval(() => {
-      setElapsed({
-        meeting: duration('meeting', status.meeting),
-        microphone: duration('microphone', status.microphone),
-      });
-    }, 500);
-    return () => window.clearInterval(interval);
+    statusRef.current = status;
   }, [status]);
 
+  useEffect(() => {
+    if (status !== 'recording') return;
+    const interval = window.setInterval(() => setSeconds(Math.floor((Date.now() - recordingStartedAtRef.current) / 1000)), 500);
+    return () => window.clearInterval(interval);
+  }, [status, seconds]);
+
   useEffect(() => () => {
-    (Object.keys(streams.current) as AudioSource[]).forEach((source) => {
-      const recorder = recorders.current[source];
-      if (recorder && recorder.state !== 'inactive') recorder.stop();
-      streams.current[source]?.getTracks().forEach((track) => track.stop());
-    });
+    const recorder = recorderRef.current;
+    if (recorder && recorder.state !== 'inactive') recorder.stop();
+    cleanupAudio();
+    const socket = socketRef.current;
+    if (socket && socket.readyState < WebSocket.CLOSING) socket.close();
   }, []);
 
-  function duration(source: AudioSource, sourceStatus: CaptureStatus) {
-    const activeSeconds = sourceStatus === 'recording' && startedAt.current[source]
-      ? (Date.now() - startedAt.current[source]!) / 1000
-      : 0;
-    return Math.floor(accumulatedSeconds.current[source] + activeSeconds);
+  function cleanupAudio() {
+    streamsRef.current.forEach((stream) => stream.getTracks().forEach((track) => track.stop()));
+    streamsRef.current = [];
+    if (audioContextRef.current && audioContextRef.current.state !== 'closed') void audioContextRef.current.close();
+    audioContextRef.current = null;
   }
 
-  async function startCapture(source: AudioSource) {
-    if (!meetingTitle.trim()) {
-      setError('Enter a meeting title first.');
-      return;
+  function fail(message: string) {
+    if (terminalRef.current) return;
+    terminalRef.current = true;
+    setStatus('failed');
+    setError(message);
+    const recorder = recorderRef.current;
+    if (recorder && recorder.state !== 'inactive') {
+      recorder.onstop = null;
+      recorder.stop();
     }
-    if (!consent) {
-      setError('Confirm you have permission to record before starting.');
-      return;
-    }
-    if (typeof MediaRecorder === 'undefined' || !navigator.mediaDevices) {
-      setError('Audio capture is not supported in this browser. Try a current version of Chrome or Edge.');
+    cleanupAudio();
+  }
+
+  async function startMeeting() {
+    if (!meetingTitle.trim() || status === 'requesting' || status === 'connecting' || status === 'recording' || status === 'processing') return;
+    if (!consent) { setError('Confirm you have permission to record before starting.'); return; }
+    if (!backendOnline) { setError('The backend is offline. Start it, then try again.'); return; }
+    if (!navigator.mediaDevices || typeof MediaRecorder === 'undefined') {
+      setError('Audio capture is not supported here. Try a current version of Chrome or Edge.');
       return;
     }
 
     setError('');
-    setUploadMessage('');
-    setStatus((current) => ({ ...current, [source]: 'requesting' }));
-    let stream: MediaStream | undefined;
-
+    setNotice('');
+    setProcessingPhase('');
+    setTranscript('');
+    setSummary('');
+    setSeconds(0);
+    terminalRef.current = false;
+    setStatus('requesting');
+    let meetingId = '';
     try {
-      if (source === 'microphone') {
-        stream = await navigator.mediaDevices.getUserMedia({
-          audio: { echoCancellation: true, noiseSuppression: true },
-          video: false,
-        });
-      } else {
-        if (!navigator.mediaDevices.getDisplayMedia) {
-          throw new Error('Tab audio capture is unavailable. Use Chrome or Edge and share a browser tab with audio.');
-        }
-        stream = await navigator.mediaDevices.getDisplayMedia({ video: true, audio: true });
-        if (!stream.getAudioTracks().length) {
-          throw new Error('No tab audio was shared. Try again and enable “Share tab audio”.');
-        }
+      // Request both sources in the click handler so browsers can show their permission prompts.
+      let tab: MediaStream;
+      try {
+        tab = await navigator.mediaDevices.getDisplayMedia({ video: true, audio: true });
+      } catch {
+        throw new Error('Tab sharing was cancelled or unavailable. Share the meeting tab and enable “Share tab audio”.');
       }
+      streamsRef.current.push(tab);
+      if (!tab.getAudioTracks().length) throw new Error('No tab audio was shared. Select a browser tab and enable “Share tab audio”.');
 
-      const recorder = new MediaRecorder(new MediaStream(stream.getAudioTracks()));
-      const chunks: Blob[] = [];
-      streams.current[source] = stream;
-      recorders.current[source] = recorder;
-      accumulatedSeconds.current[source] = 0;
-      startedAt.current[source] = Date.now();
+      let microphone: MediaStream;
+      try {
+        microphone = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true }, video: false });
+      } catch (reason) {
+        throw new Error(reason instanceof DOMException && reason.name === 'NotAllowedError'
+          ? 'Microphone permission was denied. Allow microphone access and try again.'
+          : 'Microphone access is unavailable. Check your input device.');
+      }
+      streamsRef.current.push(microphone);
 
-      recorder.ondataavailable = (event) => { if (event.data.size > 0) chunks.push(event.data); };
-      recorder.onstop = () => {
-        const blob = new Blob(chunks, { type: recorder.mimeType || 'audio/webm' });
-        const name = `${safeTitle(meetingTitle)}-${source}.webm`;
-        setFiles((current) => ({ ...current, [source]: { blob, name, seconds: accumulatedSeconds.current[source] } }));
-        setStatus((current) => ({ ...current, [source]: 'ready' }));
-        stream?.getTracks().forEach((track) => track.stop());
-        delete recorders.current[source];
-        delete streams.current[source];
+      const response = await apiFetch('/api/meetings', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ title: meetingTitle.trim() }),
+      });
+      if (!response.ok) {
+        const body = await response.json().catch(() => ({})) as { detail?: string };
+        throw new Error(body.detail || 'Could not create the meeting. Check your account and backend.');
+      }
+      const meeting = await response.json() as { id: string };
+      meetingId = meeting.id;
+
+      const socket = new WebSocket(audioSocketUrl(meetingId));
+      socketRef.current = socket;
+      setStatus('connecting');
+      socket.onmessage = (event) => {
+        try {
+          const message = JSON.parse(event.data) as {
+            type: string; status?: CaptureStatus; segment?: TranscriptSegment; transcript?: string;
+            phase?: ProcessingPhase; analysis?: { summary?: string }; message?: string;
+          };
+          if (message.type === 'status' && message.status) {
+            setStatus(message.status);
+            if (message.phase) setProcessingPhase(message.phase);
+          }
+          if (message.type === 'transcript' && message.segment?.text) {
+            const segment = message.segment;
+            setTranscript((current) => `${current}${current ? '\n' : ''}[${Number(segment.start).toFixed(1)}s] ${segment.speaker ? `${segment.speaker}: ` : ''}${segment.text}`);
+          }
+          if (message.type === 'notice') setNotice(message.message || 'Transcription is taking longer than expected.');
+          if (message.type === 'complete') {
+            terminalRef.current = true;
+            setStatus(message.status || 'completed');
+            setProcessingPhase('');
+            setTranscript(message.transcript || '');
+            setSummary(message.analysis?.summary || '');
+            setNotice(message.message || 'Meeting transcript and results have been saved.');
+            cleanupAudio();
+            void onMeetingComplete?.().catch(() => undefined);
+          }
+          if (message.type === 'error') fail(message.message || 'The backend could not finish this recording.');
+        } catch {
+          fail('The backend sent an unreadable response. Check its terminal for details.');
+        }
       };
+      const socketReady = new Promise<void>((resolve, reject) => {
+        socket.onopen = () => resolve();
+        socket.onerror = () => reject(new Error('Audio connection failed. Check that the backend is running.'));
+        socket.onclose = () => {
+          if (!terminalRef.current && statusRef.current !== 'processing') fail('The audio connection ended unexpectedly. The backend will process audio received so far; check meeting history for the result.');
+        };
+      });
+      await socketReady;
+      socket.send(JSON.stringify({ type: 'start' }));
 
-      recorder.start(1000);
-      setFiles((current) => ({ ...current, [source]: undefined }));
-      setStatus((current) => ({ ...current, [source]: 'recording' }));
-    } catch (reason) {
-      stream?.getTracks().forEach((track) => track.stop());
-      setStatus((current) => ({ ...current, [source]: 'error' }));
-      setError(reason instanceof Error ? reason.message : 'Could not start audio capture. Check browser permissions.');
-    }
-  }
-
-  function togglePause(source: AudioSource) {
-    const recorder = recorders.current[source];
-    if (!recorder) return;
-    if (recorder.state === 'recording') {
-      accumulatedSeconds.current[source] += (Date.now() - (startedAt.current[source] ?? Date.now())) / 1000;
-      recorder.pause();
-      setStatus((current) => ({ ...current, [source]: 'paused' }));
-    } else if (recorder.state === 'paused') {
-      startedAt.current[source] = Date.now();
-      recorder.resume();
-      setStatus((current) => ({ ...current, [source]: 'recording' }));
-    }
-  }
-
-  function stopCapture(source: AudioSource) {
-    const recorder = recorders.current[source];
-    if (!recorder || recorder.state === 'inactive') return;
-    if (recorder.state === 'recording') {
-      accumulatedSeconds.current[source] += (Date.now() - (startedAt.current[source] ?? Date.now())) / 1000;
-    }
-    recorder.stop();
-    streams.current[source]?.getTracks().forEach((track) => track.stop());
-  }
-
-  async function uploadCaptures() {
-    const pending = Object.entries(latestFiles.current) as [AudioSource, CaptureFile][];
-    if (!pending.length || uploading) return;
-    setUploading(true);
-    setError('');
-    setUploadMessage('');
-    const uploaded: AudioSource[] = [];
-    try {
-      for (const [source, capture] of pending) {
-        await uploadAudio(capture.blob, capture.name);
-        uploaded.push(source);
-        setFiles((current) => {
-          const updated = { ...current };
-          delete updated[source];
-          return updated;
-        });
+      const context = new AudioContext();
+      audioContextRef.current = context;
+      const destination = context.createMediaStreamDestination();
+      for (const stream of [microphone, tab]) {
+        context.createMediaStreamSource(stream).connect(destination);
       }
-      setUploadMessage(`${uploaded.map(sourceLabel).join(' and ')} saved.`);
+      const mimeType = MediaRecorder.isTypeSupported('audio/webm;codecs=opus') ? 'audio/webm;codecs=opus' : 'audio/webm';
+      const recorder = new MediaRecorder(destination.stream, { mimeType });
+      recorderRef.current = recorder;
+      dataQueueRef.current = Promise.resolve();
+      recorder.ondataavailable = (event) => {
+        if (!event.data.size || terminalRef.current) return;
+        dataQueueRef.current = dataQueueRef.current.then(async () => {
+          const bytes = await event.data.arrayBuffer();
+          if (socket.readyState !== WebSocket.OPEN) throw new Error('Audio connection closed before all audio was sent.');
+          socket.send(bytes);
+        }).catch(() => fail('Audio could not be sent to the backend. The recording has stopped.'));
+      };
+      recorder.start(3000);
+      recordingStartedAtRef.current = Date.now();
+      setStatus('recording');
+      tab.getVideoTracks().forEach((track) => track.addEventListener('ended', () => stopMeeting()));
     } catch (reason) {
-      setError(reason instanceof Error ? reason.message : 'Audio upload failed.');
-      if (uploaded.length) setUploadMessage(`${uploaded.map(sourceLabel).join(', ')} uploaded before the error.`);
-    } finally {
-      setUploading(false);
+      cleanupAudio();
+      const socket = socketRef.current;
+      if (socket && socket.readyState < WebSocket.CLOSING) socket.close();
+      if (meetingId) void apiFetch(`/api/meetings/${encodeURIComponent(meetingId)}`, { method: 'DELETE' }).catch(() => undefined);
+      setStatus('failed');
+      setError(reason instanceof Error ? reason.message : 'Could not start the meeting.');
     }
   }
 
-  const hasCaptures = Boolean(files.meeting || files.microphone);
+  function stopMeeting() {
+    if (statusRef.current !== 'recording') return;
+    setStatus('processing');
+    setError('');
+    const socket = socketRef.current;
+    const recorder = recorderRef.current;
+    const finish = async () => {
+      try {
+        await dataQueueRef.current;
+        if (!socket || socket.readyState !== WebSocket.OPEN) throw new Error('Audio connection closed before the final audio chunk was sent.');
+        socket.send(JSON.stringify({ type: 'stop' }));
+      } catch {
+        fail('Could not finish sending audio to the backend. Check the backend terminal and meeting history.');
+      }
+    };
+    if (recorder && recorder.state !== 'inactive') {
+      recorder.onstop = () => { cleanupAudio(); void finish(); };
+      recorder.stop();
+    } else {
+      cleanupAudio();
+      void finish();
+    }
+  }
+
+  const active = status === 'requesting' || status === 'connecting' || status === 'recording' || status === 'processing';
+  const clock = `${Math.floor(seconds / 60).toString().padStart(2, '0')}:${(seconds % 60).toString().padStart(2, '0')}`;
 
   return (
     <section className="capture-simple">
       <div className="capture-main-card">
-        <label className="meeting-title-input">Meeting title<input value={meetingTitle} onChange={(event) => setMeetingTitle(event.target.value)} placeholder="Weekly planning" /></label>
-        <label className="capture-consent"><input type="checkbox" checked={consent} onChange={(event) => setConsent(event.target.checked)} /><span>Participants have agreed to recording.</span></label>
-        <p className="capture-tip"><Headphones size={14} />Headphones recommended</p>
+        <label className="meeting-title-input">Meeting title<input value={meetingTitle} onChange={(event) => setMeetingTitle(event.target.value)} placeholder="Weekly planning" disabled={active} /></label>
+        <label className="capture-consent"><input type="checkbox" checked={consent} onChange={(event) => setConsent(event.target.checked)} disabled={active} /><span>Participants have agreed to recording.</span></label>
+        <p className="capture-tip"><Headphones size={14} />Headphones recommended to reduce echo</p>
 
         <div className="capture-source-cards">
-          <CaptureSourceCard source="meeting" label="Meeting tab" status={status.meeting} seconds={elapsed.meeting} file={files.meeting} onStart={startCapture} onPause={togglePause} onStop={stopCapture} />
-          <CaptureSourceCard source="microphone" label="Microphone" status={status.microphone} seconds={elapsed.microphone} file={files.microphone} onStart={startCapture} onPause={togglePause} onStop={stopCapture} />
+          <SourceStatus icon={<Headphones size={16} />} label="Meeting tab" detail={active ? 'Shared tab audio' : 'Capture audio from the meeting tab'} active={active} />
+          <SourceStatus icon={<Mic size={16} />} label="Microphone" detail={active ? 'Microphone audio' : 'Capture your microphone'} active={active} />
         </div>
 
+        {status === 'recording' && <div className="capture-live-state"><span><i /> Recording · transcript preview after 30 seconds · {clock}</span><Wifi size={14} /></div>}
+        {status === 'processing' && <p className="capture-feedback"><LoaderCircle size={14} className="spin" /> {processingPhase === 'transcription' ? 'Transcribing the full recording…' : processingPhase === 'speaker_labels' ? 'Adding speaker labels…' : processingPhase === 'analysis' ? 'Generating summary and action items…' : processingPhase === 'saving' ? 'Saving meeting results…' : 'Finalizing meeting…'}</p>}
         {error && <p className="capture-feedback error" role="alert">{error}</p>}
-        <div className="capture-actions"><span className="capture-save-status">{hasCaptures ? `${Object.values(files).filter(Boolean).length} audio file${Object.values(files).filter(Boolean).length === 1 ? '' : 's'} ready` : ''}</span><button className="primary-button" disabled={!backendOnline || uploading || !hasCaptures || !meetingTitle.trim()} onClick={uploadCaptures}>{uploading ? <><RefreshCw size={14} className="spin" /> Saving…</> : <>Save recording <ArrowRight size={14} /></>}</button></div>
-        {uploadMessage && <p className="capture-feedback success" role="status">{uploadMessage}</p>}
-        {backendOnline && <p className="capture-api-note"><ShieldCheck size={14} />Transcription is not connected yet.</p>}
+        {notice && <p className="capture-feedback success" role="status">{notice}</p>}
+
+        <div className="capture-actions">
+          <span className="capture-save-status">{status === 'completed' ? <><Check size={14} /> Meeting saved</> : status === 'failed' ? 'Recording stopped' : ''}</span>
+          {status === 'recording'
+            ? <button className="primary-button" onClick={stopMeeting}><Square size={13} fill="currentColor" /> Stop and process</button>
+            : <button className="primary-button" disabled={!backendOnline || active || !meetingTitle.trim()} onClick={() => void startMeeting()}>
+              {active ? <><LoaderCircle size={14} className="spin" /> {status === 'processing' ? 'Processing…' : 'Starting…'}</> : <><AudioLines size={14} /> Start meeting <ArrowRight size={14} /></>}
+            </button>}
+        </div>
+        <p className="capture-api-note"><ShieldCheck size={14} />Audio is streamed to the local backend for transcription.</p>
       </div>
+
+      {(transcript || summary) && <section className="capture-results" aria-live="polite">
+        {summary && <div><h2>Summary</h2><p>{summary}</p></div>}
+        <div><h2>Transcript</h2>{transcript ? <pre>{transcript}</pre> : <p>Transcription will appear here when detected.</p>}</div>
+      </section>}
     </section>
   );
 }
 
-function sourceLabel(source: AudioSource) { return source === 'meeting' ? 'Tab audio' : 'Microphone audio'; }
-
-function safeTitle(value: string) {
-  return value.trim().toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 60) || 'meeting';
-}
-
-function CaptureSourceCard({ source, label, status, seconds, file, onStart, onPause, onStop }: {
-  source: AudioSource;
-  label: string;
-  status: CaptureStatus;
-  seconds: number;
-  file?: CaptureFile;
-  onStart: (source: AudioSource) => void;
-  onPause: (source: AudioSource) => void;
-  onStop: (source: AudioSource) => void;
-}) {
-  const [previewUrl, setPreviewUrl] = useState('');
-  useEffect(() => {
-    if (!file) { setPreviewUrl(''); return; }
-    const url = URL.createObjectURL(file.blob);
-    setPreviewUrl(url);
-    return () => URL.revokeObjectURL(url);
-  }, [file]);
-
-  const busy = status === 'recording' || status === 'paused' || status === 'requesting';
-  const time = (duration: number) => `${Math.floor(duration / 60).toString().padStart(2, '0')}:${Math.floor(duration % 60).toString().padStart(2, '0')}`;
-
-  return (
-    <article className={`capture-source-card ${status}`}>
-      <div className="capture-source-title"><span className="capture-source-icon">{source === 'meeting' ? <Headphones size={16} /> : <Mic size={16} />}</span><span><b>{label}</b><small>{status === 'recording' ? `Recording · ${time(seconds)}` : status === 'paused' ? `Paused · ${time(seconds)}` : file ? `Ready · ${time(file.seconds)}` : status === 'requesting' ? 'Allow access' : status === 'error' ? 'Unavailable' : 'Ready'}</small></span><span className={`source-status-dot ${status}`} /></div>
-      {file && previewUrl && <audio className="capture-audio-preview" controls src={previewUrl} aria-label={`${label} preview`} />}
-      <div className="capture-source-controls">
-        {!busy && <button onClick={() => onStart(source)}><Radio size={13} />{file ? 'Record again' : 'Start capture'}</button>}
-        {busy && <><button onClick={() => onPause(source)}>{status === 'paused' ? <Play size={12} /> : <Pause size={12} />}{status === 'paused' ? 'Resume' : 'Pause'}</button><button className="stop-capture" onClick={() => onStop(source)}><Square size={10} fill="currentColor" /> Stop</button></>}
-        {status === 'requesting' && <small>Approve the browser permission prompt.</small>}
-      </div>
-    </article>
-  );
+function SourceStatus({ icon, label, detail, active }: { icon: ReactNode; label: string; detail: string; active: boolean }) {
+  return <article className={`capture-source-card ${active ? 'recording' : ''}`}>
+    <div className="capture-source-title"><span className="capture-source-icon">{icon}</span><span><b>{label}</b><small>{detail}</small></span><span className={`source-status-dot ${active ? 'recording' : ''}`} /></div>
+    <div className="capture-source-controls"><small>{active ? 'Connected' : 'Ready when you start'}</small></div>
+  </article>;
 }

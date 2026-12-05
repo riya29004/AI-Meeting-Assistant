@@ -2,7 +2,13 @@ anyio>=4.14.2,<5
 fastapi==0.141.1
 idna>=3.10
 python-dotenv==1.2.1
-supabase>=2.0,<3
+psycopg[binary]>=3.2,<4
 starlette>=1.0.1,<2
 uvicorn[standard]==0.52.4
--r requirements-ml.txt
+# Local speech-to-text dependencies.
+faster-whisper>=1.1,<2
+# faster-whisper 1.2.1 calls av.open(metadata_errors=...), removed by PyAV 19.
+av>=11,<19
+
+# Optional local speaker diarization. The model also requires Hugging Face access.
+pyannote.audio>=4.0,<5

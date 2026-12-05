@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import shutil
 import tempfile
 import uuid
@@ -18,9 +19,10 @@ from pydantic import BaseModel, Field
 from starlette.concurrency import run_in_threadpool
 from starlette.websockets import WebSocketState
 
-from database import UPLOAD_DIR, connect, supabase_client, supabase_configured
-from routes.auth import COOKIE_NAME, require_user, session_user
+from database import UPLOAD_DIR, connect
+from routes.auth import COOKIE_NAME, require_manager, require_user, session_user
 from services.analysis import analyze_transcript
+from services.reminders import send_task_assignment_email
 from services.transcription import transcribe_file
 from services.speakers import label_speakers
 
@@ -34,6 +36,16 @@ def now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+async def send_processing_phase(websocket: WebSocket, phase: str) -> None:
+    if websocket.application_state != WebSocketState.CONNECTED:
+        return
+    try:
+        await websocket.send_json({"type": "status", "status": "processing", "phase": phase})
+    except Exception:
+        # Processing continues and is saved even if the browser has disconnected.
+        pass
+
+
 def json_list(value: Any) -> list[str]:
     if isinstance(value, str):
         return json.loads(value or "[]")
@@ -41,9 +53,6 @@ def json_list(value: Any) -> list[str]:
 
 
 def update_meeting_record(meeting_id: str, values: dict[str, Any]) -> None:
-    if supabase_configured():
-        supabase_client().table("meetings").update(values).eq("id", meeting_id).execute()
-        return
     assignments = ", ".join(f"{column} = ?" for column in values)
     with connect() as db:
         db.execute(f"UPDATE meetings SET {assignments} WHERE id = ?", (*values.values(), meeting_id))
@@ -58,17 +67,11 @@ def insert_transcript_segment(meeting_id: str, segment: dict[str, Any]) -> None:
         "text": segment["text"],
         "created_at": now(),
     }
-    if supabase_configured():
-        supabase_client().table("transcript_segments").insert(values).execute()
-    else:
-        with connect() as db:
-            db.execute("INSERT INTO transcript_segments (meeting_id, start_seconds, end_seconds, speaker, text, created_at) VALUES (?, ?, ?, ?, ?, ?)", tuple(values.values()))
+    with connect() as db:
+        db.execute("INSERT INTO transcript_segments (meeting_id, start_seconds, end_seconds, speaker, text, created_at) VALUES (?, ?, ?, ?, ?, ?)", tuple(values.values()))
 
 
 def get_transcript_segments(meeting_id: str) -> list[dict[str, Any]]:
-    if supabase_configured():
-        rows = supabase_client().table("transcript_segments").select("start_seconds,end_seconds,speaker,text").eq("meeting_id", meeting_id).order("start_seconds").execute().data or []
-        return [{"start": row["start_seconds"], "end": row["end_seconds"], "speaker": row["speaker"], "text": row["text"]} for row in rows]
     with connect() as db:
         return [dict(row) for row in db.execute("SELECT start_seconds AS start, end_seconds AS end, speaker, text FROM transcript_segments WHERE meeting_id = ? ORDER BY start_seconds", (meeting_id,)).fetchall()]
 
@@ -77,17 +80,11 @@ def public_meeting(row: Any, db: Any) -> dict:
     meeting = dict(row)
     meeting["key_points"] = json_list(meeting.get("key_points"))
     meeting["decisions"] = json_list(meeting.get("decisions"))
-    if supabase_configured():
-        client = supabase_client()
-        meeting["tasks"] = meeting.get("tasks") or client.table("tasks").select("*").eq("meeting_id", meeting["id"]).order("created_at").execute().data or []
-        nested_segments = meeting.pop("transcript_segments", None)
-        if nested_segments is not None:
-            meeting["segments"] = [{"start": item["start_seconds"], "end": item["end_seconds"], "speaker": item["speaker"], "text": item["text"]} for item in nested_segments]
-        else:
-            meeting["segments"] = get_transcript_segments(meeting["id"])
-    else:
-        meeting["tasks"] = [dict(item) for item in db.execute("SELECT * FROM tasks WHERE meeting_id = ? ORDER BY created_at", (meeting["id"],))]
-        meeting["segments"] = [dict(item) for item in db.execute("SELECT start_seconds AS start, end_seconds AS end, speaker, text FROM transcript_segments WHERE meeting_id = ? ORDER BY start_seconds", (meeting["id"],))]
+    tasks = [dict(item) for item in db.execute("SELECT tasks.*, users.email AS account_email FROM tasks LEFT JOIN users ON users.id = tasks.assignee_user_id WHERE tasks.meeting_id = ? ORDER BY tasks.created_at", (meeting["id"],))]
+    for task in tasks:
+        task["assignee"] = task.pop("account_email") or task["assignee"] or ""
+    meeting["tasks"] = tasks
+    meeting["segments"] = [dict(item) for item in db.execute("SELECT start_seconds AS start, end_seconds AS end, speaker, text FROM transcript_segments WHERE meeting_id = ? ORDER BY start_seconds", (meeting["id"],))]
     meeting.pop("recording_path", None)
     return meeting
 
@@ -98,20 +95,17 @@ class MeetingCreate(BaseModel):
 
 class TaskUpdate(BaseModel):
     title: str | None = Field(default=None, min_length=1, max_length=300)
-    assignee: str | None = Field(default=None, max_length=160)
+    assignee_user_id: str | None = Field(default=None, max_length=64)
     due_date: str | None = Field(default=None, max_length=40)
     status: str | None = Field(default=None, pattern="^(needs_review|pending|completed|rejected)$")
 
 
 @router.post("", status_code=201)
-def create_meeting(payload: MeetingCreate, user: dict = Depends(require_user)):
+def create_meeting(payload: MeetingCreate, user: dict = Depends(require_manager)):
     title = payload.title.strip()
     if not title:
         raise HTTPException(status_code=422, detail="Meeting title cannot be blank")
     meeting_id, created_at = str(uuid.uuid4()), now()
-    if supabase_configured():
-        row = supabase_client().table("meetings").insert({"id": meeting_id, "workspace_id": user["workspace_id"], "title": title, "status": "ready", "created_at": created_at}).execute().data[0]
-        return public_meeting(row, None)
     with connect() as db:
         db.execute("INSERT INTO meetings (id, workspace_id, title, status, created_at) VALUES (?, ?, ?, 'ready', ?)", (meeting_id, user["workspace_id"], title, created_at))
         row = db.execute("SELECT * FROM meetings WHERE id = ? AND workspace_id = ?", (meeting_id, user["workspace_id"])).fetchone()
@@ -120,21 +114,65 @@ def create_meeting(payload: MeetingCreate, user: dict = Depends(require_user)):
 
 @router.get("")
 def list_meetings(user: dict = Depends(require_user)):
-    if supabase_configured():
-        rows = supabase_client().table("meetings").select("*,tasks(*),transcript_segments(start_seconds,end_seconds,speaker,text)").eq("workspace_id", user["workspace_id"]).order("created_at", desc=True).limit(500).execute().data or []
-        return [public_meeting(row, None) for row in rows]
+    if user["role"] not in {"manager", "employee"}:
+        raise HTTPException(status_code=403, detail="This account has no valid workspace role")
     with connect() as db:
+        if user["role"] == "employee":
+            rows = db.execute(
+                "SELECT meetings.id AS workspace_meeting_id, meetings.title AS workspace_meeting_title, "
+                "meetings.created_at AS workspace_meeting_created_at, tasks.*, users.email AS account_email "
+                "FROM meetings JOIN tasks ON tasks.meeting_id = meetings.id "
+                "JOIN users ON users.id = tasks.assignee_user_id "
+                "WHERE meetings.workspace_id = ? AND tasks.assignee_user_id = ? "
+                "AND tasks.status IN ('pending', 'completed') "
+                "ORDER BY meetings.created_at DESC, tasks.created_at",
+                (user["workspace_id"], user["id"]),
+            ).fetchall()
+            employee_records: dict[str, dict[str, Any]] = {}
+            for row in rows:
+                meeting_id = row["workspace_meeting_id"]
+                if meeting_id not in employee_records:
+                    employee_records[meeting_id] = {
+                        "id": meeting_id,
+                        "title": row["workspace_meeting_title"],
+                        "created_at": row["workspace_meeting_created_at"],
+                        "tasks": [],
+                    }
+                task = dict(row)
+                task.pop("workspace_meeting_id", None)
+                task.pop("workspace_meeting_title", None)
+                task.pop("workspace_meeting_created_at", None)
+                task["assignee"] = task.pop("account_email") or task["assignee"] or ""
+                employee_records[meeting_id]["tasks"].append(task)
+            # Employee task views must not expose the meeting transcript or other employees' work.
+            return list(employee_records.values())
         rows = db.execute("SELECT * FROM meetings WHERE workspace_id = ? ORDER BY created_at DESC LIMIT 500", (user["workspace_id"],)).fetchall()
-        return [public_meeting(row, db) for row in rows]
+        meetings = [dict(row) for row in rows]
+        if not meetings:
+            return []
+        meeting_ids = [meeting["id"] for meeting in meetings]
+        placeholders = ", ".join("?" for _ in meeting_ids)
+        task_rows = db.execute(
+            f"SELECT tasks.*, users.email AS account_email FROM tasks "
+            f"LEFT JOIN users ON users.id = tasks.assignee_user_id "
+            f"WHERE tasks.meeting_id IN ({placeholders}) ORDER BY tasks.created_at",
+            tuple(meeting_ids),
+        ).fetchall()
+        tasks_by_meeting: dict[str, list[dict[str, Any]]] = {meeting_id: [] for meeting_id in meeting_ids}
+        for row in task_rows:
+            task = dict(row)
+            task["assignee"] = task.pop("account_email") or task["assignee"] or ""
+            tasks_by_meeting[task["meeting_id"]].append(task)
+        for meeting in meetings:
+            meeting["key_points"] = json_list(meeting.get("key_points"))
+            meeting["decisions"] = json_list(meeting.get("decisions"))
+            meeting["tasks"] = tasks_by_meeting[meeting["id"]]
+            meeting.pop("recording_path", None)
+        return meetings
 
 
 @router.get("/{meeting_id}")
-def get_meeting(meeting_id: str, user: dict = Depends(require_user)):
-    if supabase_configured():
-        rows = supabase_client().table("meetings").select("*").eq("id", meeting_id).eq("workspace_id", user["workspace_id"]).limit(1).execute().data
-        if not rows:
-            raise HTTPException(status_code=404, detail="Meeting not found")
-        return public_meeting(rows[0], None)
+def get_meeting(meeting_id: str, user: dict = Depends(require_manager)):
     with connect() as db:
         row = db.execute("SELECT * FROM meetings WHERE id = ? AND workspace_id = ?", (meeting_id, user["workspace_id"])).fetchone()
         if row is None:
@@ -143,16 +181,7 @@ def get_meeting(meeting_id: str, user: dict = Depends(require_user)):
 
 
 @router.delete("/{meeting_id}", status_code=204)
-def delete_meeting(meeting_id: str, user: dict = Depends(require_user)):
-    if supabase_configured():
-        rows = supabase_client().table("meetings").select("recording_path").eq("id", meeting_id).eq("workspace_id", user["workspace_id"]).limit(1).execute().data
-        if not rows:
-            raise HTTPException(status_code=404, detail="Meeting not found")
-        recording = Path(rows[0]["recording_path"]) if rows[0].get("recording_path") else None
-        supabase_client().table("meetings").delete().eq("id", meeting_id).execute()
-        if recording and recording.parent.resolve() == UPLOAD_DIR.resolve():
-            recording.unlink(missing_ok=True)
-        return
+def delete_meeting(meeting_id: str, user: dict = Depends(require_manager)):
     with connect() as db:
         row = db.execute("SELECT recording_path FROM meetings WHERE id = ? AND workspace_id = ?", (meeting_id, user["workspace_id"])).fetchone()
         if row is None:
@@ -165,66 +194,97 @@ def delete_meeting(meeting_id: str, user: dict = Depends(require_user)):
 
 class TaskCreate(BaseModel):
     title: str = Field(min_length=1, max_length=300)
-    assignee: str = Field(default="", max_length=160)
+    assignee_user_id: str | None = Field(default=None, max_length=64)
     due_date: str | None = Field(default=None, max_length=40)
 
 
 @router.post("/{meeting_id}/tasks", status_code=201)
-def create_task(meeting_id: str, payload: TaskCreate, user: dict = Depends(require_user)):
+def create_task(meeting_id: str, payload: TaskCreate, user: dict = Depends(require_manager)):
     title = payload.title.strip()
     if not title:
         raise HTTPException(status_code=422, detail="Task title cannot be blank")
     task_id = str(uuid.uuid4())
-    if supabase_configured():
-        client = supabase_client()
-        if not client.table("meetings").select("id").eq("id", meeting_id).eq("workspace_id", user["workspace_id"]).limit(1).execute().data:
-            raise HTTPException(status_code=404, detail="Meeting not found")
-        return client.table("tasks").insert({"id": task_id, "meeting_id": meeting_id, "title": title, "assignee": payload.assignee.strip(), "due_date": payload.due_date, "status": "needs_review", "created_at": now()}).execute().data[0]
     with connect() as db:
-        if not db.execute("SELECT id FROM meetings WHERE id = ? AND workspace_id = ?", (meeting_id, user["workspace_id"])).fetchone():
+        meeting = db.execute("SELECT id, title FROM meetings WHERE id = ? AND workspace_id = ?", (meeting_id, user["workspace_id"])).fetchone()
+        if not meeting:
             raise HTTPException(status_code=404, detail="Meeting not found")
-        db.execute("INSERT INTO tasks (id, meeting_id, title, assignee, due_date, status, created_at) VALUES (?, ?, ?, ?, ?, 'needs_review', ?)", (task_id, meeting_id, title, payload.assignee.strip(), payload.due_date, now()))
-        return dict(db.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone())
+        employee_email = validate_task_assignee(db, payload.assignee_user_id, user["workspace_id"])
+        status = "pending" if payload.assignee_user_id else "needs_review"
+        db.execute("INSERT INTO tasks (id, meeting_id, title, assignee, assignee_user_id, due_date, status, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)", (task_id, meeting_id, title, employee_email, payload.assignee_user_id, payload.due_date, status, now()))
+        created = dict(db.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone())
+    if payload.assignee_user_id:
+        created["assignment_email_status"] = send_task_assignment_email(
+            employee_email,
+            title=title,
+            due_date=payload.due_date,
+            meeting_title=str(meeting["title"]),
+        )
+    return created
+
+
+def validate_task_assignee(db: Any, employee_id: str | None, workspace_id: str) -> str:
+    if not employee_id:
+        return ""
+    employee = db.execute("SELECT users.email FROM users JOIN workspace_members ON workspace_members.user_id = users.id WHERE users.id = ? AND workspace_members.workspace_id = ? AND workspace_members.role IN ('employee', 'member')", (employee_id, workspace_id)).fetchone()
+    if not employee:
+        raise HTTPException(status_code=422, detail="Choose an employee from this workspace")
+    return employee["email"]
+
+
+def match_employee_name(db: Any, workspace_id: str, spoken_name: Any) -> Any | None:
+    """Match an explicitly extracted assignee name to one unique workspace employee."""
+    if not isinstance(spoken_name, str) or not spoken_name.strip():
+        return None
+    target_parts = [part.casefold() for part in re.findall(r"[\w]+", spoken_name, flags=re.UNICODE) if len(part) > 1]
+    if not target_parts:
+        return None
+    target = "".join(target_parts)
+    employees = db.execute(
+        "SELECT users.id, users.email, users.name FROM workspace_members "
+        "JOIN users ON users.id = workspace_members.user_id "
+        "WHERE workspace_members.workspace_id = ? "
+        "AND workspace_members.role IN ('employee', 'member')",
+        (workspace_id,),
+    ).fetchall()
+    matches = []
+    for employee in employees:
+        local = re.sub(r"[._+-]+", " ", employee["email"].split("@", 1)[0])
+        parts = [part.casefold() for part in re.findall(r"[\w]+", f"{employee['name'] or ''} {local}", flags=re.UNICODE) if len(part) > 1]
+        aliases = {"".join(parts), *parts}
+        if target in aliases or (len(target_parts) > 1 and all(part in parts for part in target_parts)):
+            matches.append(employee)
+    return matches[0] if len(matches) == 1 else None
+
+
+def task_assignee(db: Any, workspace_id: str, task: dict[str, Any]) -> tuple[str, str]:
+    employee = match_employee_name(db, workspace_id, task.get("assignee"))
+    if employee is None:
+        return "", ""
+    return employee["id"], employee["email"]
 
 
 @router.post("/{meeting_id}/analyze")
-async def analyze_meeting(meeting_id: str, user: dict = Depends(require_user)):
-    if supabase_configured():
-        rows = supabase_client().table("meetings").select("transcript").eq("id", meeting_id).eq("workspace_id", user["workspace_id"]).limit(1).execute().data
-        meeting = rows[0] if rows else None
-    else:
-        with connect() as db:
-            meeting = db.execute("SELECT transcript FROM meetings WHERE id = ? AND workspace_id = ?", (meeting_id, user["workspace_id"])).fetchone()
+async def analyze_meeting(meeting_id: str, user: dict = Depends(require_manager)):
+    with connect() as db:
+        meeting = db.execute("SELECT transcript FROM meetings WHERE id = ? AND workspace_id = ?", (meeting_id, user["workspace_id"])).fetchone()
     if meeting is None:
         raise HTTPException(status_code=404, detail="Meeting not found")
     if not meeting["transcript"].strip():
         raise HTTPException(status_code=409, detail="A transcript is required before analysis")
     try:
-        result = await run_in_threadpool(analyze_transcript, meeting["transcript"])
+        result = await run_in_threadpool(analyze_transcript, meeting["transcript"], meeting_id)
         if result.get("status") != "complete":
             raise RuntimeError("Configure an LLM provider in backend/.env before rerunning analysis.")
     except Exception as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
-    if supabase_configured():
-        client = supabase_client()
-        client.table("meetings").update({"summary": result["summary"], "key_points": result["key_points"], "decisions": result["decisions"], "error": None}).eq("id", meeting_id).eq("workspace_id", user["workspace_id"]).execute()
-        client.table("tasks").delete().eq("meeting_id", meeting_id).eq("status", "needs_review").execute()
-        task_rows = []
-        for task in result["tasks"]:
-            title = str(task.get("title", "")).strip()[:300]
-            if title:
-                task_rows.append({"id": str(uuid.uuid4()), "meeting_id": meeting_id, "title": title, "assignee": str(task.get("assignee", ""))[:160], "due_date": str(task.get("due_date", ""))[:40] or None, "status": "needs_review", "source_text": str(task.get("source_text", ""))[:1000], "created_at": now()})
-        if task_rows:
-            client.table("tasks").insert(task_rows).execute()
-        row = client.table("meetings").select("*").eq("id", meeting_id).eq("workspace_id", user["workspace_id"]).limit(1).execute().data[0]
-        return public_meeting(row, None)
     with connect() as db:
         db.execute("UPDATE meetings SET summary = ?, key_points = ?, decisions = ?, error = NULL WHERE id = ? AND workspace_id = ?", (result["summary"], json.dumps(result["key_points"]), json.dumps(result["decisions"]), meeting_id, user["workspace_id"]))
         db.execute("DELETE FROM tasks WHERE meeting_id = ? AND status = 'needs_review'", (meeting_id,))
         for task in result["tasks"]:
             title = str(task.get("title", "")).strip()[:300]
             if title:
-                db.execute("INSERT INTO tasks (id, meeting_id, title, assignee, due_date, status, source_text, created_at) VALUES (?, ?, ?, ?, ?, 'needs_review', ?, ?)", (str(uuid.uuid4()), meeting_id, title, str(task.get("assignee", ""))[:160], str(task.get("due_date", ""))[:40] or None, str(task.get("source_text", ""))[:1000], now()))
+                assignee_id, assignee_email = task_assignee(db, user["workspace_id"], task)
+                db.execute("INSERT INTO tasks (id, meeting_id, title, assignee, assignee_user_id, due_date, status, source_text, created_at) VALUES (?, ?, ?, ?, ?, ?, 'needs_review', ?, ?)", (str(uuid.uuid4()), meeting_id, title, assignee_email, assignee_id or None, str(task.get("due_date", ""))[:40] or None, str(task.get("source_text", ""))[:1000], now()))
         row = db.execute("SELECT * FROM meetings WHERE id = ? AND workspace_id = ?", (meeting_id, user["workspace_id"])).fetchone()
         return public_meeting(row, db)
 
@@ -233,39 +293,83 @@ def update_task(meeting_id: str, task_id: str, payload: TaskUpdate, user: dict =
     changes = payload.model_dump(exclude_unset=True)
     if not changes:
         raise HTTPException(status_code=422, detail="Provide at least one task field to update")
-    if any(value is None for key, value in changes.items() if key != "due_date"):
+    if any(value is None for key, value in changes.items() if key not in {"due_date", "assignee_user_id"}):
         raise HTTPException(status_code=422, detail="Task fields cannot be null")
-    if supabase_configured():
-        client = supabase_client()
-        meeting = client.table("meetings").select("id").eq("id", meeting_id).eq("workspace_id", user["workspace_id"]).limit(1).execute().data
-        task = client.table("tasks").select("id").eq("id", task_id).eq("meeting_id", meeting_id).limit(1).execute().data
-        if not meeting or not task:
-            raise HTTPException(status_code=404, detail="Task not found")
-        updated = client.table("tasks").update(changes).eq("id", task_id).eq("meeting_id", meeting_id).execute().data
-        return updated[0]
+    if user["role"] == "employee":
+        if set(changes) != {"status"} or changes["status"] not in {"pending", "completed"}:
+            raise HTTPException(status_code=403, detail="Employees can only update the status of their assigned tasks")
+    elif user["role"] != "manager":
+        raise HTTPException(status_code=403, detail="This account has no valid workspace role")
+    assignment_email: str | None = None
+    assignment_payload: dict[str, str | None] | None = None
     with connect() as db:
-        exists = db.execute("SELECT tasks.id FROM tasks JOIN meetings ON meetings.id = tasks.meeting_id WHERE tasks.id = ? AND tasks.meeting_id = ? AND meetings.workspace_id = ?", (task_id, meeting_id, user["workspace_id"])).fetchone()
-        if not exists:
+        query = "SELECT tasks.*, meetings.title AS meeting_title FROM tasks JOIN meetings ON meetings.id = tasks.meeting_id WHERE tasks.id = ? AND tasks.meeting_id = ? AND meetings.workspace_id = ?"
+        params: tuple[Any, ...] = (task_id, meeting_id, user["workspace_id"])
+        if user["role"] == "employee":
+            query += " AND tasks.assignee_user_id = ? AND tasks.status IN ('pending', 'completed')"
+            params += (user["id"],)
+        current = db.execute(query, params).fetchone()
+        if not current:
             raise HTTPException(status_code=404, detail="Task not found")
+
+        if user["role"] == "manager" and "assignee_user_id" in changes:
+            changes["assignee"] = validate_task_assignee(db, changes["assignee_user_id"], user["workspace_id"])
+        new_assignee_id = changes.get("assignee_user_id", current["assignee_user_id"])
+        new_status = changes.get("status", current["status"])
+        if user["role"] == "manager" and new_status == "pending" and not new_assignee_id:
+            raise HTTPException(status_code=422, detail="Assign this task to a workspace employee before confirming it")
+
+        # Notify on first confirmation and on reassignment of an already active task.
+        assignment_changed = bool(new_assignee_id and new_assignee_id != current["assignee_user_id"])
+        newly_confirmed = new_status == "pending" and current["status"] != "pending"
+        if user["role"] == "manager" and new_assignee_id and new_status == "pending" and (assignment_changed or newly_confirmed):
+            assignment_email = validate_task_assignee(db, new_assignee_id, user["workspace_id"])
+            assignment_payload = {
+                "title": str(changes.get("title", current["title"])),
+                "due_date": changes.get("due_date", current["due_date"]),
+                "meeting_title": str(current["meeting_title"]),
+            }
+
         db.execute("UPDATE tasks SET " + ", ".join(f"{key} = ?" for key in changes) + " WHERE id = ? AND meeting_id = ?", (*changes.values(), task_id, meeting_id))
-        return dict(db.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone())
+        updated = dict(db.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone())
+
+    if assignment_email and assignment_payload:
+        updated["assignment_email_status"] = send_task_assignment_email(assignment_email, **assignment_payload)
+    return updated
+
+
+@router.delete("/{meeting_id}/tasks/{task_id}", status_code=204)
+def delete_completed_task(meeting_id: str, task_id: str, user: dict = Depends(require_manager)):
+    with connect() as db:
+        task = db.execute(
+            "SELECT tasks.id, tasks.assignee_user_id, meetings.workspace_id "
+            "FROM tasks JOIN meetings ON meetings.id = tasks.meeting_id "
+            "WHERE tasks.id = ? AND tasks.meeting_id = ? AND meetings.workspace_id = ? AND tasks.status = 'completed' FOR UPDATE OF tasks",
+            (task_id, meeting_id, user["workspace_id"]),
+        ).fetchone()
+        if not task:
+            exists = db.execute(
+                "SELECT 1 FROM tasks JOIN meetings ON meetings.id = tasks.meeting_id "
+                "WHERE tasks.id = ? AND tasks.meeting_id = ? AND meetings.workspace_id = ?",
+                (task_id, meeting_id, user["workspace_id"]),
+            ).fetchone()
+            if not exists:
+                raise HTTPException(status_code=404, detail="Task not found")
+            raise HTTPException(status_code=409, detail="Only completed tasks can be deleted")
+        db.execute(
+            "INSERT INTO deleted_completed_tasks (task_id, workspace_id, assignee_user_id, deleted_at) VALUES (?, ?, ?, ?) ON CONFLICT (task_id) DO NOTHING",
+            (task["id"], task["workspace_id"], task["assignee_user_id"], now()),
+        )
+        db.execute("DELETE FROM tasks WHERE id = ? AND meeting_id = ?", (task_id, meeting_id))
 
 
 @router.get("/{meeting_id}/minutes", response_class=PlainTextResponse)
-def download_minutes(meeting_id: str, user: dict = Depends(require_user)):
-    if supabase_configured():
-        client = supabase_client()
-        rows = client.table("meetings").select("*").eq("id", meeting_id).eq("workspace_id", user["workspace_id"]).limit(1).execute().data
-        if not rows:
+def download_minutes(meeting_id: str, user: dict = Depends(require_manager)):
+    with connect() as db:
+        row = db.execute("SELECT * FROM meetings WHERE id = ? AND workspace_id = ?", (meeting_id, user["workspace_id"])).fetchone()
+        if row is None:
             raise HTTPException(status_code=404, detail="Meeting not found")
-        row = rows[0]
-        tasks = client.table("tasks").select("*").eq("meeting_id", meeting_id).order("created_at").execute().data or []
-    else:
-        with connect() as db:
-            row = db.execute("SELECT * FROM meetings WHERE id = ? AND workspace_id = ?", (meeting_id, user["workspace_id"])).fetchone()
-            if row is None:
-                raise HTTPException(status_code=404, detail="Meeting not found")
-            tasks = db.execute("SELECT * FROM tasks WHERE meeting_id = ? ORDER BY created_at", (meeting_id,)).fetchall()
+        tasks = db.execute("SELECT * FROM tasks WHERE meeting_id = ? ORDER BY created_at", (meeting_id,)).fetchall()
     points, decisions = json_list(row["key_points"]), json_list(row["decisions"])
     body = [f"# {row['title']}", "", f"Date: {row['created_at']}", f"Status: {row['status']}", "", "## Summary", row["summary"] or "No summary available.", "", "## Key points"]
     body += [f"- {item}" for item in points] or ["- No key points available."]
@@ -277,16 +381,9 @@ def download_minutes(meeting_id: str, user: dict = Depends(require_user)):
 
 
 @router.get("/calendar/export.ics", response_class=PlainTextResponse)
-def export_calendar(user: dict = Depends(require_user)):
-    if supabase_configured():
-        client = supabase_client()
-        meetings = client.table("meetings").select("id,title").eq("workspace_id", user["workspace_id"]).execute().data or []
-        meeting_titles = {meeting["id"]: meeting["title"] for meeting in meetings}
-        tasks = client.table("tasks").select("*").in_("meeting_id", list(meeting_titles)).not_.is_("due_date", "null").neq("status", "rejected").order("due_date").execute().data if meeting_titles else []
-        tasks = [{**task, "meeting_title": meeting_titles.get(task["meeting_id"], "")} for task in tasks or []]
-    else:
-        with connect() as db:
-            tasks = db.execute("SELECT tasks.*, meetings.title AS meeting_title FROM tasks JOIN meetings ON meetings.id = tasks.meeting_id WHERE tasks.due_date IS NOT NULL AND tasks.status != 'rejected' AND meetings.workspace_id = ? ORDER BY tasks.due_date", (user["workspace_id"],)).fetchall()
+def export_calendar(user: dict = Depends(require_manager)):
+    with connect() as db:
+        tasks = db.execute("SELECT tasks.*, meetings.title AS meeting_title FROM tasks JOIN meetings ON meetings.id = tasks.meeting_id WHERE tasks.due_date IS NOT NULL AND tasks.status != 'rejected' AND meetings.workspace_id = ? ORDER BY tasks.due_date", (user["workspace_id"],)).fetchall()
     def escape(value: str) -> str:
         return value.replace("\\", "\\\\").replace(";", "\\;").replace(",", "\\,").replace("\n", "\\n")
     lines = ["BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:-//MeetMind//Local Calendar//EN", "CALSCALE:GREGORIAN"]
@@ -310,12 +407,11 @@ async def stream_audio(websocket: WebSocket, meeting_id: str):
     if not user:
         await websocket.close(code=4401, reason="Sign in to continue")
         return
-    if supabase_configured():
-        rows = supabase_client().table("meetings").select("id,status").eq("id", meeting_id).eq("workspace_id", user["workspace_id"]).limit(1).execute().data
-        row = rows[0] if rows else None
-    else:
-        with connect() as db:
-            row = db.execute("SELECT id, status FROM meetings WHERE id = ? AND workspace_id = ?", (meeting_id, user["workspace_id"])).fetchone()
+    if user["role"] != "manager":
+        await websocket.close(code=4403, reason="Manager access is required")
+        return
+    with connect() as db:
+        row = db.execute("SELECT id, status FROM meetings WHERE id = ? AND workspace_id = ?", (meeting_id, user["workspace_id"])).fetchone()
     if row is None or row["status"] not in {"ready", "failed", "interrupted"}:
         await websocket.close(code=4409, reason="Meeting unavailable")
         return
@@ -325,13 +421,24 @@ async def stream_audio(websocket: WebSocket, meeting_id: str):
     seen_segments: set[tuple[int, str]] = set()
     transcription_failed = False
     transcription_error = ""
-    model_capability_sent = False
+    preview_attempted = False
     command_started = False
     finalized = False
+    client_disconnected = False
     try:
         with recording_path.open("xb") as recording:
             while True:
-                message = await websocket.receive()
+                try:
+                    message = await websocket.receive()
+                except WebSocketDisconnect:
+                    # A dropped browser connection still leaves a usable recording.
+                    client_disconnected = True
+                    break
+                if message.get("type") == "websocket.disconnect":
+                    # Starlette returns the disconnect event from receive(); do not
+                    # call receive() again after it, or it raises RuntimeError.
+                    client_disconnected = True
+                    break
                 if message.get("bytes") is not None:
                     chunk = message["bytes"]
                     if len(chunk) > MAX_CHUNK_BYTES or total_bytes + len(chunk) > MAX_RECORDING_BYTES:
@@ -341,13 +448,18 @@ async def stream_audio(websocket: WebSocket, meeting_id: str):
                     total_bytes += len(chunk)
                     elapsed += 3
                     recording.flush()
-                    if elapsed >= 12 and total_bytes > 4096 and not transcription_failed:
+                    # Transcribe one short preview, not a growing copy of the entire
+                    # recording every few seconds. Reprocessing every prefix made
+                    # long meetings increasingly slow and competed with audio capture.
+                    if elapsed >= 30 and total_bytes > 4096 and not preview_attempted:
                         elapsed = 0
+                        preview_attempted = True
                         snapshot_path: Path | None = None
                         try:
                             with tempfile.NamedTemporaryFile(suffix=".webm", dir=UPLOAD_DIR, delete=False) as snapshot:
                                 snapshot_path = Path(snapshot.name)
-                            shutil.copyfile(recording_path, snapshot_path)
+                            with recording_path.open("rb") as source, snapshot_path.open("wb") as target:
+                                shutil.copyfileobj(source, target)
                             segments = await run_in_threadpool(transcribe_file, snapshot_path)
                             for segment in segments:
                                 key = (round(segment["start"]), segment["text"])
@@ -355,11 +467,9 @@ async def stream_audio(websocket: WebSocket, meeting_id: str):
                                     seen_segments.add(key)
                                     insert_transcript_segment(meeting_id, segment)
                                     await websocket.send_json({"type": "transcript", "segment": segment})
-                            model_capability_sent = True
                         except RuntimeError as exc:
                             transcription_failed, transcription_error = True, str(exc)
-                            if not model_capability_sent:
-                                await websocket.send_json({"type": "notice", "message": transcription_error})
+                            await websocket.send_json({"type": "notice", "message": transcription_error})
                         except Exception:
                             # Growing WebM snapshots may not be decodable until the recorder finalizes.
                             pass
@@ -378,11 +488,9 @@ async def stream_audio(websocket: WebSocket, meeting_id: str):
         if not command_started:
             raise ValueError("Recording session did not start")
         update_meeting_record(meeting_id, {"status": "processing", "ended_at": now(), "recording_path": str(recording_path)})
-        try:
-            await websocket.send_json({"type": "status", "status": "processing", "phase": "transcription"})
-        except Exception:
-            # Keep processing and persisting if the browser disconnects after sending stop.
-            logger.info("Client disconnected after stopping meeting %s", meeting_id)
+        if client_disconnected:
+            logger.warning("Audio WebSocket disconnected for meeting %s; finalizing received audio", meeting_id)
+        await send_processing_phase(websocket, "transcription")
         final_segments: list[dict[str, Any]] = []
         try:
             final_segments = await run_in_threadpool(transcribe_file, recording_path)
@@ -400,6 +508,7 @@ async def stream_audio(websocket: WebSocket, meeting_id: str):
             final_segments = get_transcript_segments(meeting_id)
         speaker_notice = None
         if final_segments and not transcription_failed:
+            await send_processing_phase(websocket, "speaker_labels")
             try:
                 final_segments, speaker_notice = await run_in_threadpool(label_speakers, recording_path, final_segments)
             except Exception:
@@ -408,41 +517,30 @@ async def stream_audio(websocket: WebSocket, meeting_id: str):
         transcript = "\n".join(f"[{part['start']:0.1f}s] {part['speaker'] + ': ' if part.get('speaker') else ''}{part['text']}" for part in final_segments)
         if not transcription_failed:
             # Replace interim snapshots with the finalized transcript segments.
-            if supabase_configured():
-                client = supabase_client()
-                client.table("transcript_segments").delete().eq("meeting_id", meeting_id).execute()
-                if final_segments:
-                    client.table("transcript_segments").insert([{"meeting_id": meeting_id, "start_seconds": item["start"], "end_seconds": item["end"], "speaker": item.get("speaker"), "text": item["text"], "created_at": now()} for item in final_segments]).execute()
-            else:
-                with connect() as db:
-                    db.execute("DELETE FROM transcript_segments WHERE meeting_id = ?", (meeting_id,))
-                    for segment in final_segments:
-                        db.execute("INSERT INTO transcript_segments (meeting_id, start_seconds, end_seconds, speaker, text, created_at) VALUES (?, ?, ?, ?, ?, ?)", (meeting_id, segment["start"], segment["end"], segment["speaker"], segment["text"], now()))
+            with connect() as db:
+                db.execute("DELETE FROM transcript_segments WHERE meeting_id = ?", (meeting_id,))
+                for segment in final_segments:
+                    db.execute("INSERT INTO transcript_segments (meeting_id, start_seconds, end_seconds, speaker, text, created_at) VALUES (?, ?, ?, ?, ?, ?)", (meeting_id, segment["start"], segment["end"], segment["speaker"], segment["text"], now()))
         analysis: dict[str, Any] = {"summary": "", "key_points": [], "decisions": [], "tasks": [], "status": "skipped"}
         analysis_error = ""
         if transcript and not transcription_failed:
+            await send_processing_phase(websocket, "analysis")
             try:
-                analysis = await run_in_threadpool(analyze_transcript, transcript)
-            except Exception:
+                analysis = await run_in_threadpool(analyze_transcript, transcript, meeting_id)
+            except Exception as exc:
                 logger.exception("Meeting analysis failed for meeting %s", meeting_id)
-                analysis_error = "Transcript saved, but AI analysis did not complete. You can retry it later."
+                analysis_error = f"Transcript saved, but AI analysis did not complete. You can retry it later. ({exc})"
         final_status = "failed" if transcription_failed else ("completed" if transcript else "saved")
-        if supabase_configured():
-            update_meeting_record(meeting_id, {"status": final_status, "ended_at": now(), "transcript": transcript, "summary": analysis.get("summary", ""), "key_points": analysis.get("key_points", []), "decisions": analysis.get("decisions", []), "error": analysis_error or transcription_error or None})
-            tasks_to_save = []
+        await send_processing_phase(websocket, "saving")
+        with connect() as db:
+            meeting_row = db.execute("SELECT workspace_id FROM meetings WHERE id = ?", (meeting_id,)).fetchone()
+            meeting_workspace_id = meeting_row["workspace_id"] if meeting_row else ""
+            db.execute("UPDATE meetings SET status = ?, ended_at = COALESCE(ended_at, ?), transcript = ?, summary = ?, key_points = ?, decisions = ?, error = ? WHERE id = ?", (final_status, now(), transcript, analysis.get("summary", ""), json.dumps(analysis.get("key_points", [])), json.dumps(analysis.get("decisions", [])), analysis_error or transcription_error, meeting_id))
             for task in analysis.get("tasks", []):
                 title = str(task.get("title", "")).strip()[:300]
                 if title:
-                    tasks_to_save.append({"id": str(uuid.uuid4()), "meeting_id": meeting_id, "title": title, "assignee": str(task.get("assignee", ""))[:160], "due_date": str(task.get("due_date", ""))[:40] or None, "status": "needs_review", "source_text": str(task.get("source_text", ""))[:1000], "created_at": now()})
-            if tasks_to_save:
-                supabase_client().table("tasks").insert(tasks_to_save).execute()
-        else:
-            with connect() as db:
-                db.execute("UPDATE meetings SET status = ?, ended_at = COALESCE(ended_at, ?), transcript = ?, summary = ?, key_points = ?, decisions = ?, error = ? WHERE id = ?", (final_status, now(), transcript, analysis.get("summary", ""), json.dumps(analysis.get("key_points", [])), json.dumps(analysis.get("decisions", [])), analysis_error or transcription_error, meeting_id))
-                for task in analysis.get("tasks", []):
-                    title = str(task.get("title", "")).strip()[:300]
-                    if title:
-                        db.execute("INSERT INTO tasks (id, meeting_id, title, assignee, due_date, status, source_text, created_at) VALUES (?, ?, ?, ?, ?, 'needs_review', ?, ?)", (str(uuid.uuid4()), meeting_id, title, str(task.get("assignee", ""))[:160], str(task.get("due_date", ""))[:40] or None, str(task.get("source_text", ""))[:1000], now()))
+                    assignee_id, assignee_email = task_assignee(db, meeting_workspace_id, task)
+                    db.execute("INSERT INTO tasks (id, meeting_id, title, assignee, assignee_user_id, due_date, status, source_text, created_at) VALUES (?, ?, ?, ?, ?, ?, 'needs_review', ?, ?)", (str(uuid.uuid4()), meeting_id, title, assignee_email, assignee_id or None, str(task.get("due_date", ""))[:40] or None, str(task.get("source_text", ""))[:1000], now()))
         finalized = True
         retention_days = int(os.getenv("AUDIO_RETENTION_DAYS", "30"))
         if retention_days <= 0:

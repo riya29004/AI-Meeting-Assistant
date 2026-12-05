@@ -14,12 +14,12 @@ _pipeline_lock = threading.Lock()
 def label_speakers(path: Path, segments: list[dict]) -> tuple[list[dict], str | None]:
     token = os.getenv("HF_TOKEN", "").strip()
     if not token:
-        return segments, "Speaker labels are off. Set HF_TOKEN and install requirements-speaker.txt to enable local diarization."
+        return segments, "Speaker labels are off. Set HF_TOKEN and accept access to pyannote/speaker-diarization-community-1 on Hugging Face to enable local diarization."
     global _pipeline
     try:
         from pyannote.audio import Pipeline
     except ImportError:
-        return segments, "Speaker labels are off. Install requirements-speaker.txt in the backend environment."
+        return segments, "Speaker labels are off. Install backend requirements with `pip install -r requirements.txt` from the backend folder."
     try:
         with _pipeline_lock:
             if _pipeline is None:

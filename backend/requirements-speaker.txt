@@ -1,2 +1,0 @@
-# Optional local speaker diarization. The model is gated and requires a Hugging Face token.
-pyannote.audio>=4.0,<5

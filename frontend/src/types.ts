@@ -1,6 +1,9 @@
 export type Route =
   | '/'
   | '/login'
+  | '/login/manager'
+  | '/login/employee'
+  // Backward-compatible aliases for older bookmarks.
   | '/login/admin'
   | '/login/assignee'
   | '/register'
@@ -10,7 +13,8 @@ export type Route =
   | '/capture'
   | '/review'
   | '/tasks'
-  | '/analytics';
+  | '/analytics'
+  | '/profile';
 
-export type WorkspaceRole = 'admin' | 'assignee';
+export type WorkspaceRole = 'manager' | 'employee';
 export type Navigate = (route: Route) => void;

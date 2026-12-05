@@ -60,7 +60,7 @@ export default function LandingPage({ navigate }: { navigate: Navigate }) {
             <FeatureColumn number="02" title="REVIEW">Check AI-generated summaries and action suggestions before sharing them.</FeatureColumn>
             <FeatureColumn number="03" title="FOLLOW THROUGH">Assign work with an owner and deadline, then track its status.</FeatureColumn>
           </div>
-          <p className="product-status-note">Current backend support: health checks and audio file storage. Transcription, AI analysis, and task services are not connected yet.</p>
+          <p className="product-status-note">This prototype connects meeting capture, transcription and AI analysis with manager review and employee task tracking. AI features depend on the backend services and credentials being configured.</p>
         </section>
 
         <Workflow />
